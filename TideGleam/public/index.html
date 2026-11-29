@@ -605,7 +605,7 @@
     <div class="name" id="hdrName">主人</div>
     <div class="sub" id="sub">连接中…</div>
   </div>
-  <button id="aiBtn" class="ai-btn" title="切换 AI"><span id="aiBtnName">AI</span></button>
+  <button id="aiBtn" class="ai-btn" title="切换 AI"><span id="aiBtnName">DeepSeek</span></button>
   <div class="dot wait" id="dot"></div>
   <button id="settingsBtn" class="icon-btn" title="设置">⚙</button>
 </header>
@@ -733,9 +733,9 @@
     <div class="page" id="page-ai">
       <div class="profile">
         <div class="set-avatar" id="aiAvatarView"><img src="/icon-192.png" alt=""></div>
-        <div class="set-nick" id="aiNickView">AI</div>
+        <div class="set-nick" id="aiNickView">小鱼</div>
         <input type="file" id="aiAvatarFile" accept="image/*" hidden>
-        <input type="text" id="aiNickInput" maxlength="12" placeholder="AI" hidden>
+        <input type="text" id="aiNickInput" maxlength="12" placeholder="小鱼" hidden>
       </div>
       <div class="set-row">
         <label>对方的气泡颜色</label>
@@ -751,7 +751,7 @@
       <div class="themes" id="themes"></div>
     </div>
 
-    <div class="set-ver">TideCove 1.3.24</div>
+    <div class="set-ver">TideCove 1.3.32</div>
   </div>
 </div>
 
@@ -787,7 +787,46 @@ const store = {
 // 必须放在所有 applySettings / 渲染之前：它们会在脚本早期被调用，
 // 用到 curAi 时如果还没初始化，会撞 TDZ 把整个页面搞死。
 let aiList = [];
+// 内置显示名：接口还没回来 / 失败时也得有正经名字，不能把内部 id（codex/claude）显示出去。
+// 必须定义在所有使用方之前——放后面会触发 TDZ（Cannot access before initialization），
+// 整个脚本会崩，App 就会显示「连不上服务器」。
+const AI_DISPLAY_FALLBACK = {
+  dsh: 'DeepSeek', claude: 'Claude', codex: 'ChatGPT', kimi: 'Kimi', gemini: 'Gemini', glm: 'GLM', all: '聚合',
+};
+// 模拟真人节奏（思考 + 打字速度）：服务端 config.humanLike 控制，发布版默认开、本地关
+let humanLike = true;
 let curAi = localStorage.getItem('tc_ai') || 'dsh';
+
+// 手机上没法开控制台：前端一报错就把现场发回服务器，写进 data/server.log。
+// 相同错误只报一次，别把日志刷爆。
+const _reportedErrors = new Set();
+function reportClientError(where, err) {
+  try {
+    const msg = String((err && err.message) || err || 'unknown').slice(0, 300);
+    const key = where + '|' + msg;
+    if (_reportedErrors.has(key)) return;
+    _reportedErrors.add(key);
+    if (_reportedErrors.size > 60) _reportedErrors.clear();
+    fetch('/api/clientlog', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        where: String(where || '').slice(0, 120),
+        msg,
+        stack: String((err && err.stack) || '').slice(0, 900),
+        ai: curAi,
+      }),
+      keepalive: true,
+    }).catch(() => {});
+  } catch { /* 上报本身绝不能再抛 */ }
+}
+window.addEventListener('error', (e) => {
+  reportClientError('window.error:' + String(e.filename || '').split('/').pop() + ':' + (e.lineno || 0), e.error || e.message);
+});
+window.addEventListener('unhandledrejection', (e) => {
+  reportClientError('unhandledrejection', e.reason);
+});
+
 const AI_ICONS = {
   dsh: '/ai-icons/dsh.png',
   claude: '/ai-icons/claude.png',
@@ -803,6 +842,12 @@ let pendingTexts = [];
 let pendingSticker = false;
 let pendingImages = [];
 let sendBatchTimer = null;
+// 页面最近一次从后台恢复的时刻。手机切回来时 WebView 可能补触发排队事件，
+// send() 用它来判断「这一下是不是假的」。
+let _resumedAt = 0;
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') _resumedAt = Date.now();
+});
 let lastSendAt = 0;
 
 const chatEl = $('#chat');
@@ -857,7 +902,7 @@ function notifyIncoming(text) {
   try { navigator.vibrate?.([70, 45, 70]); } catch { /* 没权限就算了 */ }
   flashTitle();
   if (document.hidden && 'Notification' in window && Notification.permission === 'granted') {
-    try { new Notification((loadSettings().aiNick || 'AI'), { body: String(text).slice(0, 80), tag: 'tidecove', renotify: true }); } catch { /* ignore */ }
+    try { new Notification((loadSettings().aiNick || '小鱼'), { body: String(text).slice(0, 80), tag: 'tidecove', renotify: true }); } catch { /* ignore */ }
   }
 }
 
@@ -867,6 +912,34 @@ async function askNotifyPermission() {
       await Notification.requestPermission();
     }
   } catch { /* ignore */ }
+}
+
+// 群聊 SSE 收到的条数（判断是否需要走返回值兜底）
+let groupStreamCount = 0;
+
+// 头像预加载缓存：消息晚 1-2 秒出现，这段时间用来把头像拉下来
+const avatarPreloaded = new Map();
+function avatarSrcFor(aiId) {
+  try {
+    const s = loadSettings();
+    const all = (s.aiProfiles && typeof s.aiProfiles === 'object') ? s.aiProfiles : {};
+    const p = all[aiId] || {};
+    return p.avatar || AI_ICONS[aiId] || '';
+  } catch { return AI_ICONS[aiId] || ''; }
+}
+function preloadAvatar(src) {
+  if (!src) return Promise.resolve();
+  if (avatarPreloaded.has(src)) return Promise.resolve();
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => { if (done) return; done = true; avatarPreloaded.set(src, true); resolve(); };
+    const img = new Image();
+    img.onload = finish;
+    img.onerror = finish;
+    img.src = src;
+    // 最多等 1.8 秒，等不到也先把消息放出来
+    setTimeout(finish, 1800);
+  });
 }
 
 // ── SSE 推送：服务器可主动发消息 ──
@@ -881,6 +954,17 @@ function connectEvents() {
         const msg = JSON.parse(e.data);
         if (msg.type === 'message') {
           renderSegments('ai', msg.text, { images: msg.images, audio: msg.audio, ts: msg.ts || Date.now() });
+        } else if (msg.type === 'ai_segment') {
+          // 群聊：某个 AI 一有结果就先到。先花 1-2 秒把它的头像拉下来，再渲染——
+          // 这样消息弹出来时头像已经就位，不会先闪个首字再换图
+          // 注意：这是群聊专用推送，私聊界面不该显示（否则群里的回复会串到私聊里）
+          if (curAi !== 'all') return;
+          groupStreamCount++;
+          const at = Date.now();
+          preloadAvatar(avatarSrcFor(msg.ai)).then(() => {
+            renderMessage('ai', msg.text, { ts: msg.ts || at }, true, msg.ai);
+            scrollBottom();
+          });
         } else if (msg.type === 'diary') {
           // 我自己写的日记：日记页开着就顺手刷一下
           const page = document.getElementById('pp-diary');
@@ -897,19 +981,48 @@ function connectEvents() {
 // 主人 11-20 定的规矩：只把句号藏起来，逗号换空格；感叹号、问号、省略号这些语气符号要正常显示，
 // 以前这里把 [。！？!?…] 整组删掉了，结果一句话读起来干巴巴的，连情绪都没了。
 function splitSentences(text) {
-  const src = String(text || '')
+  // 括号里的句号不算分句点，否则「（今天好热闹。我很开心）」会被从中间劈开，
+  // 屏幕上就会冒出一段只剩右括号的半截话。做法：先把括号内的句末标点换成占位符，
+  // 切完句子再换回来——而且每种标点用各自的占位符，别把「？」还原成「。」。
+  const PH_SAVE = { '。': '\uE001', '！': '\uE002', '？': '\uE003', '!': '\uE004', '?': '\uE005', '…': '\uE006' };
+  const PH_BACK = { '\uE001': '。', '\uE002': '！', '\uE003': '？', '\uE004': '!', '\uE005': '?', '\uE006': '…' };
+  let src = String(text || '')
     .replace(/\r/g, '')
     .replace(/\n+/g, ' ')
     .replace(/[，,、；;：:]/g, ' ');
+  // 成对括号/引号里的内容整块保住（含里面的句号、问号、感叹号）。
+  // 括号的种类很杂，而且中英文混着来，所以这里列全：
+  //   （）() 、【】[]［］ 、{}｛｝ 、「」『』 、《》〈〉 、〔〕〖〗 、""'' 和英文引号
+  // `[\s\S]*?` 是惰性匹配，遇到最靠前的闭合符就收——嵌套括号时它先保内层，
+  // 内层保住之后外层剩下的部分照样会被后续规则扫到，够用了。
+  src = src.replace(
+    /([（(【\[［{｛「『《〈〔〖][\s\S]*?[）)】\]］}｝」』》〉〕〗])|("[^"]*")|(“[^”]*”)|(‘[^’]*’)/g,
+    (m) => m.replace(/[。！？!?…]/g, (c) => PH_SAVE[c]),
+  );
   // 一整段「非句末标点 + 连续的句末标点」才算一句：这样 …… 和 ？！ 不会被从中间劈开
   const chunks = src.match(/[。！？!?…]*[^。！？!?…]+[。！？!?…]*/g) || [];
   return chunks
-    .map((s) => s.replace(/[。]+/g, '').replace(/\s+/g, ' ').trim())
+    .map((s) => s.replace(/[\uE001-\uE006]/g, (c) => PH_BACK[c] || c)   // 括号里的标点原样还回去
+      .replace(/[。]+$/, '')                                             // 只删段尾的句号，别动括号里的
+      .replace(/\s+/g, ' ').trim())
     .filter(Boolean);
 }
 
-function scrollBottom(smooth = true) {
+function isNearBottom() {
+  return chatEl.scrollHeight - chatEl.scrollTop - chatEl.clientHeight < 120;
+}
+
+// 用户是不是正在翻上面的历史。由 scroll 事件实时维护——比每次现算稳，
+// 因为追加内容后 scrollHeight 会变，现算容易被“刚长高的那一下”骗过去。
+let _readingHistory = false;
+chatEl.addEventListener('scroll', () => {
+  _readingHistory = !isNearBottom();
+}, { passive: true });
+
+function scrollBottom(smooth = true, force = false) {
   try {
+    // 用户正在翻上面的历史：不管谁在喊，都不许把他拽回底部
+    if (!force && (_readingHistory || !isNearBottom())) return;
     if (smooth) {
       chatEl.scrollTo({ top: chatEl.scrollHeight, behavior: 'smooth' });
     } else {
@@ -984,7 +1097,7 @@ function renderSegments(role, text, extra = {}, firstEl = null) {
   let acc = 0;
   const tasks = parts.map((seg, i) => {
     const isLast = i === parts.length - 1;
-    const typingCost = seg.length * 300; // 0.3 秒一个字
+    const typingCost = humanLike ? seg.length * 300 : 0; // 模拟打字速度（发布版）或直接显示（本地）
     const task = {
       seg,
       isLast,
@@ -1301,7 +1414,9 @@ function avatarFor(role, aiId) {
       + ' onerror="this.style.display=\'none\';this.parentNode.textContent=\'' + initial + '\'"></div>';
   }
   // AI 头像只认「当前 AI 的独立设置 / 它自己的图标」，不再回落到旧的全局 aiAvatar
-  return '<div class="avatar ai"><img src="' + aiAvatarSrc() + '" alt=""></div>';
+  const nm = String(aiDisplayName(curAi) || 'AI').slice(0, 1);
+  return '<div class="avatar ai"><img src="' + aiAvatarSrc() + '" alt=""'
+    + ' onerror="this.style.display=\'none\';this.parentNode.textContent=\'' + esc(nm) + '\'"></div>';
 }
 
 function renderMessage(role, text, extra = {}, animate = true, aiId = null) {
@@ -1340,14 +1455,21 @@ function renderMessage(role, text, extra = {}, animate = true, aiId = null) {
   }
   // 批量渲染历史时既不插 DOM 也不滚动：元素先放 fragment，最后一次性挂上去
   if (!bulkRendering) {
+    // 追加之前先看用户在不在底部：在底部就跟着新消息走，在翻历史就原地不动
+    const wasNear = isNearBottom();
     chatEl.appendChild(div);
-    scrollBottom();
+    if (wasNear) scrollBottom();
   }
   return div;
 }
 
 function parseMentionAi(text) {
-  const MAP = [['DeepSeek', 'dsh'], ['Claude', 'claude'], ['ChatGPT', 'codex'], ['Kimi', 'kimi'], ['Gemini', 'gemini']];
+  const MAP = [['DeepSeek', 'dsh'], ['Claude', 'claude'], ['ChatGPT', 'codex'], ['Kimi', 'kimi'], ['Gemini', 'gemini'], ['GLM', 'glm']];
+  // 用户在设置里起的昵称也当别名（比如把 DeepSeek 叫成别的名字）
+  try {
+    const nick = String(loadSettings().aiNick || '').trim();
+    if (nick && !MAP.some(([n]) => n === nick)) MAP.push([nick, 'dsh']);
+  } catch { /* ignore */ }
   for (const [n, id] of MAP) {
     if (text.includes('@' + n) || text.includes('＠' + n)) return id;
   }
@@ -1359,8 +1481,9 @@ function typingBubble(aiId) {
   div.className = 'msg ai anim';
   div.id = 'typing';
   div.innerHTML = avatarFor('ai', aiId || null) + '<div class="bubble"><span class="typing"><i></i><i></i><i></i></span></div>';
+  const wasNearTy = isNearBottom();
   chatEl.appendChild(div);
-  scrollBottom();
+  if (wasNearTy) scrollBottom();
   return div;
 }
 
@@ -1394,10 +1517,18 @@ function showLogin(msg, isErr) {
 }
 
 async function boot() {
-  showSplash('正在连接…');
+  // 只有这一次打开（或重新打开）才铺全屏启动页。
+  // 切后台回来时 Service Worker 更新会 reload 页面，如果每次都铺一闪「正在连接…」，
+  // 主人看着就像“断连了一下”。同一次会话里静默重载，别闪。
+  let bootedOnce = false;
+  try { bootedOnce = sessionStorage.getItem('tc_booted') === '1'; } catch { /* ignore */ }
+  if (!bootedOnce) showSplash('正在连接…');
+  else hideSplash();
   setStatus('连接中…', 'wait');
+  try { sessionStorage.setItem('tc_booted', '1'); } catch { /* ignore */ }
   try {
     const st = await api('/api/status');
+    humanLike = st.humanLike !== false;
 
     if (!store.token) {
       hideSplash();
@@ -1440,7 +1571,7 @@ function enterChat(st) {
   $('#chat').classList.remove('hidden');
   $('#bar').classList.remove('hidden');
   setStatus('在线', '');
-  // 进聊天先按当前 AI（含聚合）把胶囊画对，别停在 HTML 里的默认"AI"
+  // 进聊天先按当前 AI（含聚合）把胶囊画对，别停在 HTML 里的默认名
   renderAiBtn();
   renderAiPanel();
   loadHistory();
@@ -1488,14 +1619,14 @@ function buildMsgEls(it) {
 }
 
 // 图片是异步加载的：先落底，等所有图片加载完再落一次，否则会停在最后一条文字上
-function scrollToBottomAfterImages() {
-  scrollBottom(false);
+function scrollToBottomAfterImages(force = false) {
+  scrollBottom(false, force);
   const imgs = Array.from(chatEl.querySelectorAll('img'));
   let pending = imgs.filter((i) => !i.complete).length;
-  if (pending === 0) { scrollBottom(false); return; }
+  if (pending === 0) { scrollBottom(false, force); return; }
   const done = () => {
     pending -= 1;
-    if (pending <= 0) scrollBottom(false);
+    if (pending <= 0) scrollBottom(false, force);
   };
   imgs.forEach((img) => {
     if (img.complete) return;
@@ -1503,7 +1634,7 @@ function scrollToBottomAfterImages() {
     img.addEventListener('error', done, { once: true });
   });
   // 兜底：2 秒后无论如何再落一次
-  setTimeout(() => scrollBottom(false), 2000);
+  setTimeout(() => scrollBottom(false, force), 2000);
 }
 
 let lastRenderedTs = 0;
@@ -1511,7 +1642,11 @@ let bulkRendering = false;
 
 /** 把一批消息画进聊天区（清空后重画）。
  *  关键：整批只做一次 DOM 挂载、只滚一次底，不在循环里反复触碰 DOM。 */
-function renderHistoryItems(items) {
+function renderHistoryItems(items, forceBottom = false) {
+  // 重画前先记住用户在看哪：他要是正往上翻历史，画完不能把他甩回最底下。
+  // forceBottom 只给「切会话 / 首次进聊天」用——那两种情况本来就该落底。
+  const prevScroll = chatEl.scrollTop;
+  const wasNearBottom = chatEl.scrollHeight - prevScroll - chatEl.clientHeight < 120;
   bulkRendering = true;
   try {
     chatEl.innerHTML = '';
@@ -1524,18 +1659,28 @@ function renderHistoryItems(items) {
   } finally {
     bulkRendering = false;
   }
-  scrollToBottomAfterImages(); // 等图片加载完再落底
+  if (forceBottom || wasNearBottom) {
+    scrollToBottomAfterImages(true); // 等图片加载完再落底
+  } else {
+    chatEl.scrollTop = prevScroll; // 用户在翻历史，原地别动
+  }
 }
 
 // 每个 AI 的历史缓存：切回来先秒显，再去后台拉最新
 const historyCache = new Map();
+// 服务端还在跑群聊时，回复要等全部 AI 跑完才写进历史（有时几十秒）。
+// 切回来正好卡在中间就会少一条，所以看到 busy>0 就隔一会儿再补拉。
+let _busyRetry = 0;
+let _busyTimer = null;
 
 async function loadHistory() {
   const aiAtStart = curAi;
   const cached = historyCache.get(aiAtStart);
   if (cached && cached.length) {
     historyHasMore = true;
-    renderHistoryItems(cached); // 有缓存就先画，切换瞬间就有内容
+    // 缓存只是先垫一下：这里万一渲染出错，绝不能把后面的网络请求一起跳过，
+    // 否则切换后屏幕就停在空白上、只能杀掉 App 重开（以前就踩过这个坑）
+    try { renderHistoryItems(cached, true); } catch (e) { reportClientError('renderHistoryItems(cache)', e); }
   }
   try {
     const { items, hasMore } = await api('/api/history?token=' + encodeURIComponent(store.token) + '&limit=30&ai=' + encodeURIComponent(aiAtStart));
@@ -1545,16 +1690,31 @@ async function loadHistory() {
     const lastCached = cached && cached.length ? cached[cached.length - 1].ts : 0;
     const lastNew = items.length ? items[items.length - 1].ts : 0;
     if (!cached || !cached.length || lastCached !== lastNew || items.length !== cached.length) {
-      renderHistoryItems(items);
+      renderHistoryItems(items, !cached || !cached.length);
     }
   } catch (e) {
     // 加载失败别让屏幕停在别人的历史上
+    reportClientError('loadHistory', e);
     try { tcToast('历史加载失败：' + (e && e.message ? e.message : e), 3200); } catch { /* ignore */ }
     if (aiAtStart === curAi) {
       const box = document.getElementById('chat');
       if (box && !box.children.length) box.innerHTML = '';
     }
   }
+  // 「AI 回了但还没落盘」那一秒的补救：服务端还有聊天在跑就再来一次
+  try {
+    if (aiAtStart !== curAi) return;
+    const st = await api('/api/status');
+    if (aiAtStart !== curAi) return;
+    if (st && st.busy > 0 && _busyRetry < 40) {
+      _busyRetry += 1;
+      clearTimeout(_busyTimer);
+      _busyTimer = setTimeout(() => { if (aiAtStart === curAi) loadHistory(); }, 1800);
+    } else {
+      _busyRetry = 0;
+      clearTimeout(_busyTimer);
+    }
+  } catch { /* 状态查不到就别管了，不影响正常显示 */ }
 }
 
 /** 首屏画完之后，把其他 AI 的最近 30 条也悄悄拉进缓存——切过去就几乎不用等 */
@@ -1647,6 +1807,10 @@ sendBtn.onclick = () => {
 };
 
 async function send() {
+  // 手机 WebView 从后台回来时，会把切走期间排队的事件补触发一次（键盘回车、
+  // 按钮点击都在里面）。结果就是明明没按发送，输入框里的字自己跑出去了。
+  // 所以页面刚恢复的 1.2 秒内不吃发送请求——真人切回来不可能 1 秒内就按发。
+  if (Date.now() - _resumedAt < 1200) return;
   // 借这次点击解锁音频上下文（WebView 的 autoplay 策略）
   try {
     _audioCtx = _audioCtx || new (window.AudioContext || window.webkitAudioContext)();
@@ -1659,9 +1823,10 @@ async function send() {
   const localUrl = pendingImage;
   if (!text && !blob) return;
 
-  // 防重复：800ms 内同样的文字+图片不算第二次（手机点两下 / 卡顿重触发）
+  // 防重复：5 秒内同样的文字+图片不算第二次（手机点两下 / 切后台补触发 / 卡顿重触发）
+  // 原来是 800ms，太短——主人切走再回来隔几分钟，补触发的那一下照样能溜过去。
   const sig = text + '|' + (blob ? blob.size : 0) + '|' + (localUrl || '');
-  if (sig === lastSendSig && Date.now() - lastSendAt < 800) return;
+  if (sig === lastSendSig && Date.now() - lastSendAt < 5000) return;
   lastSendSig = sig;
   lastSendAt = Date.now();
 
@@ -1728,32 +1893,47 @@ async function flushSendBatch() {
   pendingImages = [];
   sendBatchTimer = null;
 
-  const t = typingBubble(parseMentionAi(text));
+  const isGroup = curAi === 'all';
+  // 群聊不显示"思考中"气泡：谁先回谁先冒出来（服务端逐个推 SSE）
+  // 不显示思考气泡：群聊和私聊都不挂（humanLike=true 的大脑仍走分段打字，但气泡也不提前挂）
+  const t = null;
+  groupStreamCount = 0;
   try {
     const r = await api('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: store.token, text, images, ai: curAi }),
     });
-    if (r && r.silent) { t.remove(); return; }
-    // 拿到回复后再愣 3-10 秒（真人不会秒回）
-    // 用绝对时间等：切后台冻结定时器也不影响，回来立刻补上
-    const thinkMs = 3000 + Math.random() * 7000;
-    await waitUntil(Date.now() + thinkMs);
-    // 群聊（聚合）：每个 AI 各自一条气泡，用各自的头像
-    if (r.segments && r.segments.length) {
-      t.remove();
-      for (let i = 0; i < r.segments.length; i++) {
-        const seg = r.segments[i];
-        // 第一个立刻出，后面的隔一会儿（像真的在挨个回）
-        if (i > 0) await waitUntil(Date.now() + 700 + Math.random() * 600);
-        renderMessage('ai', seg.text, { ts: Date.now() }, true, seg.ai);
+    // 群聊：SSE 已经把每个 AI 的回复逐个渲染了；万一 SSE 没到（断线），用返回值兜底
+    if (isGroup) {
+      if (groupStreamCount === 0 && r && r.segments && r.segments.length) {
+        for (const seg of r.segments) renderMessage('ai', seg.text, { ts: Date.now() }, true, seg.ai);
       }
       return;
     }
-    // 注意：不能 t.remove()，renderSegments 要靠它原地变身
+    if (r && r.silent) { if (t) t.remove(); return; }
+    // 不显示思考气泡、不模拟：回复一到就直接呈现（humanLike=true 时才走原来的分段打字）
+    if (!humanLike) {
+      if (t) t.remove();
+      if (r && r.segments && r.segments.length) {
+        for (const seg of r.segments) renderMessage('ai', seg.text, { ts: Date.now() }, true, seg.ai);
+      } else {
+        // 不装打字，但照样按句号分段——不然一整段糊在一起，刷新后历史又是分段的，看着不一致
+        const parts = splitSentences(r.reply);
+        if (!parts.length) parts.push(r.reply || '');
+        parts.forEach((seg, i) => {
+          const last = i === parts.length - 1;
+          renderMessage('ai', seg, last ? { images: r.images, audio: r.audio, ts: Date.now() } : { ts: Date.now() });
+        });
+      }
+      return;
+    }
+    if (humanLike) {
+      const thinkMs = 3000 + Math.random() * 7000;
+      await waitUntil(Date.now() + thinkMs);
+    }
     renderSegments('ai', r.reply, { images: r.images, audio: r.audio, ts: Date.now() }, t);
   } catch (e) {
-    t.remove();
+    if (t) t.remove();
     renderMessage('ai', '⚠️ ' + e.message);
   }
 }
@@ -2217,17 +2397,36 @@ async function sendVoice(blob, durationSec) {
 
   renderMessage('user', '', { audio: localUrl, duration: dur, transcript: transcript, ts: Date.now() });
 
-  const t = typingBubble(parseMentionAi(text));
+  // 不挂思考气泡（与文字消息一致）
+  const t = null;
   try {
     const r2 = await api('/api/chat', {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ token: store.token, text: transcript || '[语音]', audio: url, transcript, ai: curAi }),
     });
-    const thinkMs = 3000 + Math.random() * 7000;
-    await waitUntil(Date.now() + thinkMs);
+    if (r2 && r2.segments && r2.segments.length) {
+      if (t) t.remove();
+      for (const seg of r2.segments) renderMessage('ai', seg.text, { ts: Date.now() }, true, seg.ai);
+      return;
+    }
+    if (!humanLike) {
+      if (t) t.remove();
+      // 语音回复同样按句分段（不装打字）
+      const parts2 = splitSentences(r2.reply);
+      if (!parts2.length) parts2.push(r2.reply || '');
+      parts2.forEach((seg, i) => {
+        const last = i === parts2.length - 1;
+        renderMessage('ai', seg, last ? { images: r2.images, audio: r2.audio, ts: Date.now() } : { ts: Date.now() });
+      });
+      return;
+    }
+    if (humanLike) {
+      const thinkMs = 3000 + Math.random() * 7000;
+      await waitUntil(Date.now() + thinkMs);
+    }
     renderSegments('ai', r2.reply, { images: r2.images, audio: r2.audio, ts: Date.now() }, t);
   } catch (e) {
-    t.remove();
+    if (t) t.remove();
     renderMessage('ai', '⚠️ ' + e.message);
   }
 }
@@ -2244,24 +2443,22 @@ async function bootSilently() {
 // ── PWA：注册 Service Worker + 安装引导 ──
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('/sw.js').then((reg) => {
-    // 新版本装好后自动刷新一次，省得手机上一直跑旧缓存
+    // 以前新版本装好会自动 location.reload()。问题是手机上切后台经常会碰上这一刷，
+    // 回来就看见页面重载、像「断连了一下」。现在改成静默接管：
+    // 新 SW 本来就会 skipWaiting + clients.claim 立刻生效，页面不刷新也能用新策略，
+    // 下次正常打开自然就是新版，没必要当场闪一下。
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
       if (!nw) return;
       nw.addEventListener('statechange', () => {
         if (nw.state === 'activated') {
-          try { sessionStorage.setItem('tc_sw_reloaded', '1'); } catch { /* ignore */ }
-          location.reload();
+          try { console.info('[sw] 新版本已接管（不刷新页面）'); } catch { /* ignore */ }
         }
       });
     });
   }).catch(() => {});
   navigator.serviceWorker.addEventListener('controllerchange', () => {
-    try {
-      if (sessionStorage.getItem('tc_sw_reloaded')) return;
-      sessionStorage.setItem('tc_sw_reloaded', '1');
-      location.reload();
-    } catch { /* ignore */ }
+    try { console.info('[sw] controller 已切换（不刷新页面）'); } catch { /* ignore */ }
   });
 }
 let installPrompt = null;
@@ -2365,7 +2562,7 @@ const COLORS = ['#6d4dfa', '#0ea5e9', '#10b981', '#f59e0b', '#ef4444', '#ec4899'
   }
 
   const paintMe = setupProfile({ viewId: 'meAvatarView', nickId: 'meNickView', fileId: 'meAvatarFile', inputId: 'meNickInput', defaultNick: '主人', key: 'me' });
-  const paintAi = setupProfile({ viewId: 'aiAvatarView', nickId: 'aiNickView', fileId: 'aiAvatarFile', inputId: 'aiNickInput', defaultNick: 'AI', key: 'ai' });
+  const paintAi = setupProfile({ viewId: 'aiAvatarView', nickId: 'aiNickView', fileId: 'aiAvatarFile', inputId: 'aiNickInput', defaultNick: '小鱼', key: 'ai' });
 
   // 颜色板
   function setupColors(elId, key, fallback) {
@@ -2715,7 +2912,8 @@ window.__tcSaveResult = function (ok, msg) {
 // ── 多 AI 切换 ──
 function aiName(id) {
   const p = aiList.find((x) => x.id === id);
-  return p ? p.name : (id === 'dsh' ? 'DeepSeek' : id);
+  if (p && p.name) return p.name;
+  return AI_DISPLAY_FALLBACK[id] || id;
 }
 
 /** 当前 AI 的独立设置：头像 / 昵称 / 气泡色 / 字号 / 背景 */
@@ -2735,6 +2933,8 @@ function saveAiProfile(patch) {
 /** 这个 AI 现在该用的头像：自己设过就用，否则用它的图标 */
 function aiAvatarSrc() {
   const p = aiProfile();
+  // 群聊（聚合）没有单独图标：留空，交给首字兜底，别回落成软件图标
+  if (curAi === 'all') return p.avatar || '';
   return p.avatar || AI_ICONS[curAi] || '/icon-192.png';
 }
 
@@ -2824,6 +3024,9 @@ function setAi(id) {
   historyHasMore = true;
   historyOldestTs = 0;
   loadingMore = false;
+  // 换了对话，之前那个 AI 的补拉轮询要停掉
+  _busyRetry = 0;
+  clearTimeout(_busyTimer);
   const chatBox = document.getElementById('chat');
   if (chatBox) chatBox.innerHTML = '';
   loadHistory();
@@ -2843,7 +3046,7 @@ async function loadAIs() {
     refreshAvatars();
     // 首屏让出 1.2 秒，再把别的会话悄悄预热
     setTimeout(preloadOtherHistories, 1200);
-  } catch (e) { /* 静默失败，默认还是AI */ }
+  } catch (e) { /* 静默失败，用默认名 */ }
 }
 
 (function initAiPicker() {
@@ -3645,7 +3848,8 @@ window.__onNativePick = async function (dataUrl) {
     box.id = 'mentionBox';
     box.style.cssText = 'position:fixed;z-index:80;display:none;background:rgba(18,26,44,.97);border:1px solid rgba(120,170,240,.32);border-radius:10px;padding:6px;min-width:150px;box-shadow:0 10px 28px rgba(0,0,0,.55);backdrop-filter:blur(8px)';
     document.body.appendChild(box);
-    const NAMES = ['DeepSeek', 'Claude', 'ChatGPT', 'Kimi', 'Gemini'];
+    // @全体 → 一条消息叫醒所有人；其余是单个点名的候选
+    const NAMES = ['全体成员', 'DeepSeek', 'Claude', 'ChatGPT', 'Kimi', 'Gemini', 'GLM'];
     function hide() { box.style.display = 'none'; }
     function show() {
       box.innerHTML = NAMES.map(function (n) {

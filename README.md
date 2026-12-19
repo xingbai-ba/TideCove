@@ -9,7 +9,7 @@ Chat 1-on-1 from your phone. Everything stays on your computer: no cloud, no acc
 > 手机和电脑一对一聊天，数据全在你电脑上，不经过任何第三方 IM。
 > 一个界面同时和多个 AI 聊天 —— Claude、Gemini、ChatGPT、Kimi、DeepSeek、GLM。
 
-Current version / 当前版本: **1.3.32**
+Current version / 当前版本: **1.3.37**
 
 ---
 
@@ -26,7 +26,28 @@ In one sentence: **TideGleam is the brain, TideCove is the mouth and ears.**
 
 ---
 
-## What's new in 1.3.32 · 1.3.32 更新了什么
+## What's new in 1.3.37 · 1.3.37 更新了什么
+
+### Chat UX overhaul · 聊天体验大修
+Three rounds of fixes from a full UX audit:
+
+- Switching AI while a message is pending no longer sends it to the wrong AI
+- Sending feels instant: merge window 10s → 2.5s, "typing…" indicator, failed messages can be retried
+- Offline state is shown; you're no longer kicked back to the pairing page
+- Sending from history view auto-scrolls to bottom; timestamps align under bubbles
+- Chinese IME Enter no longer sends accidentally
+- Android back button closes sheets
+- History loads incrementally with a status hint; "jump to bottom / new message" pill
+- Repeated sends are no longer swallowed
+- Voice bubbles appear immediately on release (upload spinner)
+- Empty states, keyboard/emoji panel handling, light-theme contrast, profile entry
+
+### Visual refresh · 界面视觉优化
+Frosted-glass header & input bar, line SVG icons, new bubble shapes, calibrated dark/light palettes (#111118 / #191924), card-based profile & diary, unified login/offline/empty states.
+
+---
+
+## What's new in 1.3.32 (history) · 1.3.32 更新（历史）
 
 ### GLM support · 接入智谱 GLM
 GLM is now in the AI list — put your key in `config.json` as `glmApiKey` and it joins the chat.
